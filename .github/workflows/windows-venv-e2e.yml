@@ -15,17 +15,17 @@ concurrency:
 
 jobs:
   proof:
-    name: ${{ matrix.arch }} ${{ matrix.load }}
+    name: ${{ matrix.arch }} ${{ matrix.load }} w${{ matrix.workers }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {arch: x64, runner: blacksmith-32vcpu-windows-2025, load: idle}
-          - {arch: x64, runner: blacksmith-32vcpu-windows-2025, load: loaded}
-          - {arch: arm64, runner: windows-latest-32-arm-core, load: idle}
-          - {arch: arm64, runner: windows-latest-32-arm-core, load: loaded}
+          - {arch: x64, runner: blacksmith-32vcpu-windows-2025, load: idle, workers: '1'}
+          - {arch: x64, runner: blacksmith-32vcpu-windows-2025, load: idle, workers: '8'}
+          - {arch: x64, runner: blacksmith-32vcpu-windows-2025, load: loaded, workers: '8'}
+          - {arch: arm64, runner: windows-latest-32-arm-core, load: idle, workers: '8'}
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
@@ -43,15 +43,12 @@ jobs:
           extras: '["all"]'
           test-environment: 'true'
           prune-python-cache: true
-      - name: Copy main's test file beside this branch's
-        shell: bash
-        run: git show origin/main:tests/hermes_cli/test_win_pty_bridge.py > tests/hermes_cli/test_win_pty_bridge_mainbase.py && git diff --no-index --stat tests/hermes_cli/test_win_pty_bridge_mainbase.py tests/hermes_cli/test_win_pty_bridge.py || true
       - name: Probe + alternate main vs head
         timeout-minutes: 40
         shell: bash
         env:
           PROOF_LOAD: ${{ matrix.load }}
           PROOF_PY: ${{ steps.pm.outputs.python-path }}
-          PROOF_PROBE_N: '30'
-          PROOF_RUNS: '10'
+          PROOF_PROBE_N: '40'
+          PROOF_WORKERS: ${{ matrix.workers }}
         run: BASH_EXE="$(cygpath -w "$(command -v bash)")" "$PROOF_PY" scripts/ci/_proof/winpty_exit_race.py

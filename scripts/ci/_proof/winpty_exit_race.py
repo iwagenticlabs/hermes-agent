@@ -1,19 +1,48 @@
-"""Temporary proof driver (wine2e branch only, never merges).
+"""Temporary proof driver v2 (wine2e branch only, never merges).
 
-1. Mechanism probe: three child shapes, interleaved, through the real WinPtyBridge.
-2. The real test, main's copy vs this branch's, alternated, via scripts/run_tests.sh
-   with file retries off, so every failure is a first-attempt failure.
+Instruments pywinpty's socket-feeding reader thread to record WHY the output
+stream ended, across child shapes, serial and with parallel spawners.
 """
-import json, multiprocessing, os, re, subprocess, sys
+import json, multiprocessing, os, subprocess, sys
 
 def burn():
     while True:
         pass
 
 PROBE = r'''
-import asyncio, json, os, sys, tempfile, time
+import asyncio, json, os, socket, sys, tempfile, time
 from pathlib import Path
+import winpty.ptyprocess as pp
 from hermes_cli.win_pty_bridge import WinPtyBridge
+
+EVENTS = {}
+def _read_in_thread(address, pty, blocking):
+    log = EVENTS.setdefault(id(pty), [])
+    t0 = time.monotonic()
+    ms = lambda: round((time.monotonic() - t0) * 1000)
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    client.connect(address)
+    n = 0
+    while 1:
+        try:
+            data = pty.read(blocking=blocking)
+            if n < 4:
+                log.append(["data", ms(), len(data), data[:40]])
+            n += 1
+            try:
+                client.send(bytes(data or '0011Ignore', 'utf-8'))
+            except socket.error as e:
+                log.append(["send_error", ms(), repr(e)]); break
+            if pty.iseof():
+                log.append(["iseof", ms(), pty.isalive()])
+                try: client.send(b'')
+                except socket.error: pass
+                break
+        except Exception as e:
+            log.append(["exception", ms(), repr(e), pty.isalive()]); break
+        time.sleep(1e-3)
+    client.close()
+pp._read_in_thread = _read_in_thread
 
 def read_until(bridge, needle, timeout):
     deadline = time.monotonic() + timeout
@@ -29,12 +58,12 @@ def read_until(bridge, needle, timeout):
 
 async def one(arm, d):
     released, finished = d / "released", d / "finished"
-    stay = arm.startswith("stay")
     script = ("import os, time\n"
               f"while not os.path.exists({str(released)!r}): time.sleep(0.05)\n"
               "print('SURVI' + 'VED', flush=True)\n")
-    if stay:
+    if arm.startswith("stay"):
         script += f"while not os.path.exists({str(finished)!r}): time.sleep(0.05)\n"
+    t_spawn = time.monotonic()
     bridge = WinPtyBridge.spawn([sys.executable, "-c", script])
     try:
         ok = True
@@ -43,63 +72,55 @@ async def one(arm, d):
             ok = await asyncio.wait_for(bridge.write(paste, timeout=None), timeout=30.0)
         t = time.monotonic(); released.touch()
         out, end = await asyncio.to_thread(read_until, bridge, b"SURVIVED", 15.0)
-        return {"arm": arm, "write_ok": ok, "got": b"SURVIVED" in out, "nbytes": len(out),
-                "end": end, "ms": round((time.monotonic() - t) * 1000),
-                "alive_at_end": bridge._proc.isalive()}
+        r = {"arm": arm, "write_ok": ok, "got": b"SURVIVED" in out, "nbytes": len(out), "end": end,
+             "ms_from_release": round((time.monotonic() - t) * 1000),
+             "release_ms_after_spawn": round((t - t_spawn) * 1000),
+             "alive_at_end": bridge._proc.isalive()}
+        if not r["got"]:
+            r["events"] = EVENTS.get(id(bridge._proc.pty))
+        return r
     finally:
         released.touch(); finished.touch(); bridge.close()
+        EVENTS.pop(id(bridge._proc.pty), None)
 
-async def main(n):
-    arms = ["exit_paste", "exit_nopaste", "stay_paste"]
+async def main(n, worker):
+    arms = ["exit_nopaste", "stay_nopaste", "exit_paste", "stay_paste"]
     for i in range(n):
         for arm in arms:
             with tempfile.TemporaryDirectory() as d:
-                r = await one(arm, Path(d)); r["i"] = i
+                r = await one(arm, Path(d)); r["i"] = i; r["w"] = worker
                 print("PROBE " + json.dumps(r), flush=True)
 
-asyncio.run(main(int(sys.argv[1])))
+asyncio.run(main(int(sys.argv[1]), sys.argv[2]))
 '''
 
 def main():
-    load = os.environ["PROOF_LOAD"] == "loaded"
+    load = os.environ["PROOF_LOAD"]
     burners = []
-    if load:
+    if load == "loaded":
         burners = [multiprocessing.Process(target=burn, daemon=True) for _ in range(os.cpu_count() * 2)]
         for b in burners:
             b.start()
-    tag = f"runner={os.environ.get('RUNNER_ARCH')} load={load} cpus={os.cpu_count()} burners={len(burners)}"
+    workers = int(os.environ.get("PROOF_WORKERS", "1"))
+    n = os.environ.get("PROOF_PROBE_N", "40")
+    tag = f"runner={os.environ.get('RUNNER_ARCH')} load={load} workers={workers} n={n}"
     print("JOB " + tag, flush=True)
-
-    # 1. mechanism probe
-    probe = subprocess.run([sys.executable, "-c", PROBE, os.environ.get("PROOF_PROBE_N", "30")],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1500)
-    rows = [json.loads(l[6:]) for l in probe.stdout.splitlines() if l.startswith("PROBE ")]
+    procs = [subprocess.Popen([sys.executable, "-c", PROBE, n, str(w)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+             for w in range(workers)]
+    rows = []
+    for p in procs:
+        out, err = p.communicate(timeout=2400)
+        rows += [json.loads(l[6:]) for l in out.splitlines() if l.startswith("PROBE ")]
+        if p.returncode:
+            print("PROBE stderr:", err[-3000:], flush=True)
     for r in rows:
-        print("PROBE", json.dumps(r), flush=True)
-    if probe.returncode:
-        print("PROBE stderr:", probe.stderr[-4000:], flush=True)
-    for arm in ("exit_paste", "exit_nopaste", "stay_paste"):
+        if not r["got"]:
+            print("LOST", json.dumps(r), flush=True)
+    for arm in ("exit_nopaste", "stay_nopaste", "exit_paste", "stay_paste"):
         a = [r for r in rows if r["arm"] == arm]
         lost = [r for r in a if not r["got"]]
-        print(f"PROBE_SUMMARY {tag} arm={arm} n={len(a)} lost={len(lost)} "
-              f"lost_ends={sorted(set(r['end'] for r in lost))} lost_nbytes={sorted(set(r['nbytes'] for r in lost))}", flush=True)
-
-    # 2. the real test, main's copy vs head, alternated
-    res = {"base": [0, 0], "head": [0, 0]}
-    files = {"base": "tests/hermes_cli/test_win_pty_bridge_mainbase.py", "head": "tests/hermes_cli/test_win_pty_bridge.py"}
-    for i in range(int(os.environ.get("PROOF_RUNS", "10"))):
-        for leg in ("base", "head"):
-            r = subprocess.run([os.environ["BASH_EXE"], "scripts/run_tests.sh", "--file-retries", "0", files[leg],
-                                "--", "-m", "platforms and not integration", "-v", "--tb=line", "-k", "lands_at_once"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
-            m = re.search(r"=== Summary:.*", r.stdout)
-            good = r.returncode == 0 and bool(m and re.search(r" [1-9]\d* tests passed, 0 failed", m.group(0)))
-            res[leg][0 if good else 1] += 1
-            print(f"RUN {i} leg={leg} exit={r.returncode} summary={m.group(0) if m else None}", flush=True)
-            if not good:
-                print(r.stdout[-2500:], flush=True)
-    for leg, (p, f) in res.items():
-        print(f"RESULT {tag} leg={leg} passed={p} failed={f}", flush=True)
+        print(f"PROBE_SUMMARY {tag} arm={arm} n={len(a)} lost={len(lost)}", flush=True)
     for b in burners:
         b.terminate()
 
