@@ -22,10 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {arch: x64, runner: blacksmith-32vcpu-windows-2025, load: idle, workers: '1'}
           - {arch: x64, runner: blacksmith-32vcpu-windows-2025, load: idle, workers: '8'}
           - {arch: x64, runner: blacksmith-32vcpu-windows-2025, load: loaded, workers: '8'}
-          - {arch: arm64, runner: windows-latest-32-arm-core, load: idle, workers: '8'}
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:

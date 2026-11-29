@@ -44,6 +44,14 @@ def _read_in_thread(address, pty, blocking):
     client.close()
 pp._read_in_thread = _read_in_thread
 
+import ctypes, gc
+K = ctypes.windll.kernel32
+MODE = sys.argv[3]
+HAD_CONSOLE = bool(K.GetConsoleWindow())
+if MODE == "ownconsole" and not HAD_CONSOLE:
+    K.AllocConsole()
+PREV = []
+
 def read_until(bridge, needle, timeout):
     deadline = time.monotonic() + timeout
     buf = bytearray(); end = "timeout"
@@ -63,8 +71,15 @@ async def one(arm, d):
               "print('SURVI' + 'VED', flush=True)\n")
     if arm.startswith("stay"):
         script += f"while not os.path.exists({str(finished)!r}): time.sleep(0.05)\n"
+    if MODE == "joingc" and PREV:
+        old = PREV.pop()
+        old._proc._thread.join(15)
+        del old
+        gc.collect()
+    PREV.clear()
     t_spawn = time.monotonic()
     bridge = WinPtyBridge.spawn([sys.executable, "-c", script])
+    PREV.append(bridge)
     try:
         ok = True
         if arm.endswith("paste"):
@@ -75,16 +90,18 @@ async def one(arm, d):
         r = {"arm": arm, "write_ok": ok, "got": b"SURVIVED" in out, "nbytes": len(out), "end": end,
              "ms_from_release": round((time.monotonic() - t) * 1000),
              "release_ms_after_spawn": round((t - t_spawn) * 1000),
-             "alive_at_end": bridge._proc.isalive()}
+             "alive_at_end": bridge._proc.isalive(), "mode": MODE, "had_console": HAD_CONSOLE,
+             "console_now": bool(K.GetConsoleWindow())}
         if not r["got"]:
             r["events"] = EVENTS.get(id(bridge._proc.pty))
         return r
     finally:
         released.touch(); finished.touch(); bridge.close()
         EVENTS.pop(id(bridge._proc.pty), None)
+        del bridge
 
 async def main(n, worker):
-    arms = ["exit_nopaste", "stay_nopaste", "exit_paste", "stay_paste"]
+    arms = ["stay_nopaste", "exit_paste"]
     for i in range(n):
         for arm in arms:
             with tempfile.TemporaryDirectory() as d:
@@ -105,22 +122,24 @@ def main():
     n = os.environ.get("PROOF_PROBE_N", "40")
     tag = f"runner={os.environ.get('RUNNER_ARCH')} load={load} workers={workers} n={n}"
     print("JOB " + tag, flush=True)
-    procs = [subprocess.Popen([sys.executable, "-c", PROBE, n, str(w)], stdout=subprocess.PIPE,
+    rows = []
+    for mode in ("base", "joingc", "ownconsole"):
+      procs = [subprocess.Popen([sys.executable, "-c", PROBE, n, str(w), mode], stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
              for w in range(workers)]
-    rows = []
-    for p in procs:
+      for p in procs:
         out, err = p.communicate(timeout=2400)
         rows += [json.loads(l[6:]) for l in out.splitlines() if l.startswith("PROBE ")]
         if p.returncode:
             print("PROBE stderr:", err[-3000:], flush=True)
-    for r in rows:
-        if not r["got"]:
-            print("LOST", json.dumps(r), flush=True)
-    for arm in ("exit_nopaste", "stay_nopaste", "exit_paste", "stay_paste"):
-        a = [r for r in rows if r["arm"] == arm]
-        lost = [r for r in a if not r["got"]]
-        print(f"PROBE_SUMMARY {tag} arm={arm} n={len(a)} lost={len(lost)}", flush=True)
+    for r in [r for r in rows if not r["got"]][:6]:
+        print("LOST", json.dumps(r), flush=True)
+    for mode in ("base", "joingc", "ownconsole"):
+        for arm in ("stay_nopaste", "exit_paste"):
+            a = [r for r in rows if r["arm"] == arm and r["mode"] == mode]
+            lost = [r for r in a if not r["got"]]
+            hc = sorted(set((r["had_console"], r["console_now"]) for r in a))
+            print(f"PROBE_SUMMARY {tag} mode={mode} arm={arm} n={len(a)} lost={len(lost)} console(had,now)={hc}", flush=True)
     for b in burners:
         b.terminate()
 
