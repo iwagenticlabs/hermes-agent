@@ -420,12 +420,19 @@ class TestWinPtyBridgeIO:
         the test creates afterwards), so a write that waited for the child to read could
         only end at the bridge's own deadline, which returns False. How long conhost
         takes to take in 1 MiB is not under test: it is CPU-bound and stretches on a
-        loaded runner, so the outer bound only catches a hang."""
+        loaded runner, so the outer bound only catches a hang.
+
+        The child stays alive after printing until the test is done with it: the
+        claim is that the job keeps running, and a child that exits right after its
+        last print races pywinpty's end-of-stream check against conhost rendering
+        that print, which can end the stream with nothing read."""
         released = tmp_path / "released"
+        finished = tmp_path / "finished"
         script = (
             "import os, time\n"
             f"while not os.path.exists({str(released)!r}): time.sleep(0.05)\n"
             "print('SURVI' + 'VED', flush=True)\n"
+            f"while not os.path.exists({str(finished)!r}): time.sleep(0.05)\n"
         )
         bridge = WinPtyBridge.spawn([sys.executable, "-c", script])
         try:
@@ -436,6 +443,7 @@ class TestWinPtyBridgeIO:
             assert b"SURVIVED" in output
         finally:
             released.touch()
+            finished.touch()
             bridge.close()
 
     def test_idle_read_returns_within_its_timeout(self):
