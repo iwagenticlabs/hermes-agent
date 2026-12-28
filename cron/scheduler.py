@@ -1506,7 +1506,15 @@ def _apply_monitor_gate(
 
     if not job_has_monitor(job):
         return None, extra_prompt, None
-    _mon = check_monitor(job)
+    from cron.sweep_retry import is_sweep, prepare
+    if is_sweep(job):
+        admission = prepare(job, check_monitor)
+        if admission.early is not None:
+            return admission.early, extra_prompt, None
+        _mon = admission.monitor
+        assert _mon is not None  # successful admission always returns its fresh observation
+    else:
+        _mon = check_monitor(job)
     _mon_now = _hermes_now().strftime("%Y-%m-%d %H:%M:%S")
     header = _job_doc_header(job_name, job_id, _mon_now, "monitor")
     if not _mon.ok:
@@ -1521,7 +1529,7 @@ def _apply_monitor_gate(
         return (
             False, f"{header}**Status:** monitor source failed\n\n{_mon.error}\n", _mon_alert, _mon.error,
         ), extra_prompt, None
-    if not _mon.changed:
+    if not _mon.changed and not job.get("_sweep_admission"):
         # Unchanged: silent no_change tick (ledger doc kept; SILENT_MARKER blocks delivery).
         logger.info("Job '%s': monitor output unchanged — suppressing agent run", job_id)
         return (
@@ -2501,6 +2509,11 @@ def run_job(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        if job.get("_sweep_admission"):
+            from cron.sweep_retry import finish
+            incomplete = finish(job, result)
+            if incomplete is not None:
+                return incomplete
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the

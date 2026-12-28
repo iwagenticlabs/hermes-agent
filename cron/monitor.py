@@ -40,6 +40,7 @@ class MonitorOutcome:
     first_run: bool = False
     context_block: Optional[str] = None
     error: Optional[str] = None
+    output_hash: Optional[str] = None
 
 
 def hash_monitor_output(output: str) -> str:
@@ -152,12 +153,14 @@ def job_has_monitor(job: dict) -> bool:
     return bool(_field(job, "monitor_script") or _field(job, "monitor_url"))
 
 
-def check_monitor(job: dict) -> MonitorOutcome:
+def check_monitor(job: dict, *, force: bool = False) -> MonitorOutcome:
     """Run the monitor source and decide whether the agent should run.
 
     On change (or first run) the new hash + snapshot are persisted BEFORE the agent runs — detection
     time is the state boundary, so a failed agent run doesn't re-alert on the same content forever.
     On failure nothing is persisted.
+    ``force`` is a scoped sweep retry: re-read exact bytes and build fresh context even when
+    identical, without rewriting the detection acknowledgement or claiming a new change.
     """
     job_id = str(job.get("id") or "")
     ok, output = _run_monitor_source(job)
@@ -168,8 +171,9 @@ def check_monitor(job: dict) -> MonitorOutcome:
     raw_state = job.get("monitor_state")
     last_hash = raw_state.get("last_output_hash") if isinstance(raw_state, dict) else None
 
-    if last_hash is not None and new_hash == last_hash:
-        return MonitorOutcome(ok=True, changed=False)
+    unchanged = last_hash is not None and new_hash == last_hash
+    if unchanged and not force:
+        return MonitorOutcome(ok=True, changed=False, output_hash=new_hash)
 
     first_run = last_hash is None
     old_output = "" if first_run else _read_last_output(job_id)
@@ -193,8 +197,10 @@ def check_monitor(job: dict) -> MonitorOutcome:
             f"### Diff (previous → current)\n\n```diff\n{diff}\n```\n\n" + current
         )
 
-    _persist_monitor_state(job_id, new_hash, output)
-    return MonitorOutcome(ok=True, changed=True, first_run=first_run, context_block=context_block)
+    if not unchanged:
+        _persist_monitor_state(job_id, new_hash, output)
+    return MonitorOutcome(ok=True, changed=not unchanged, first_run=first_run,
+                          context_block=context_block, output_hash=new_hash)
 
 
 def _persist_monitor_state(job_id: str, new_hash: str, output: str) -> None:
